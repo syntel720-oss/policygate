@@ -48,6 +48,7 @@ env:
 jobs:
   plan-or-deploy:
     name: Terraform Plan (PR) / Build & Apply (main)
+    if: github.event_name == 'workflow_dispatch' || vars.AWS_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
