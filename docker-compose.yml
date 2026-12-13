@@ -1,0 +1,44 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  policygate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      APP_ENV: local-docker
+      LOG_LEVEL: INFO
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-local-docker-dev-jwt-secret-key-32-chars-minimum}
+      PLATFORM_ADMIN_KEY: ${PLATFORM_ADMIN_KEY:-local-docker-platform-admin-key}
+      STORAGE_BACKEND: local
+      LOCAL_SQLITE_PATH: /app/data/policygate.db
+      LOCAL_AUDIT_DIR: /app/data/audit
+      REDIS_URL: redis://redis:6379/0
+      PROVIDER_MODE: ${PROVIDER_MODE:-mock}
+      ALLOW_CHAOS_HEADERS: "true"
+      MOCK_PRIMARY_LATENCY_MS: "8"
+      MOCK_SECONDARY_LATENCY_MS: "12"
+    volumes:
+      - policygate_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+
+volumes:
+  policygate_data:

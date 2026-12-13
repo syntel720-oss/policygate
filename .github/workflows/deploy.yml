@@ -1,0 +1,123 @@
+name: Deploy to AWS (OIDC)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "infra/aws/**"
+      - "Dockerfile"
+      - "pyproject.toml"
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "infra/aws/**"
+      - "Dockerfile"
+      - "pyproject.toml"
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "Target environment"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      single_nat_gateway:
+        description: "Use single NAT Gateway (true = low-cost demo, false = Multi-AZ HA)"
+        required: true
+        default: true
+        type: boolean
+      enable_waf:
+        description: "Attach AWS WAFv2 IP rate-limiting ACL to ALB"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  TF_ENV: ${{ inputs.env || 'dev' }}
+
+jobs:
+  plan-or-deploy:
+    name: Terraform Plan (PR) / Build & Apply (main)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to AWS via GitHub OIDC (zero static keys)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      - name: Terraform Init (Native S3 Locking)
+        working-directory: infra/aws
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=policygate/${{ env.TF_ENV }}/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}"
+
+      - name: Terraform Plan (Pull Request)
+        if: github.event_name == 'pull_request'
+        working-directory: infra/aws
+        run: |
+          terraform plan -no-color \
+            -var="region=${{ env.AWS_REGION }}" \
+            -var="env=${{ env.TF_ENV }}" \
+            -var="image_tag=${{ github.sha }}"
+
+      - name: Ensure ECR Repository Exists & Push Image (main / manual)
+        if: github.event_name != 'pull_request'
+        id: ecr
+        run: |
+          terraform -chdir=infra/aws apply -auto-approve \
+            -target=aws_ecr_repository.app \
+            -var="region=${{ env.AWS_REGION }}" \
+            -var="env=${{ env.TF_ENV }}"
+          ECR_URL=$(terraform -chdir=infra/aws output -raw ecr_repo_url)
+          aws ecr get-login-password --region "${{ env.AWS_REGION }}" | \
+            docker login --username AWS --password-stdin "${ECR_URL%/*}"
+          docker build -t "${ECR_URL}:${{ github.sha }}" -t "${ECR_URL}:latest" .
+          docker push "${ECR_URL}:${{ github.sha }}"
+          docker push "${ECR_URL}:latest"
+          echo "ecr_url=${ECR_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Terraform Apply Full Stack
+        if: github.event_name != 'pull_request'
+        working-directory: infra/aws
+        run: |
+          terraform apply -auto-approve \
+            -var="region=${{ env.AWS_REGION }}" \
+            -var="env=${{ env.TF_ENV }}" \
+            -var="image_tag=${{ github.sha }}" \
+            -var="single_nat_gateway=${{ inputs.single_nat_gateway == false && 'false' || 'true' }}" \
+            -var="enable_waf=${{ inputs.enable_waf == true && 'true' || 'false' }}"
+
+      - name: Live ALB /health Smoke Test
+        if: github.event_name != 'pull_request'
+        working-directory: infra/aws
+        run: |
+          ALB_URL=$(terraform output -raw alb_url)
+          echo "Testing live endpoint: ${ALB_URL}/health"
+          for i in $(seq 1 30); do
+            if curl -sf "${ALB_URL}/health" | grep -q '"status":"ok"'; then
+              echo "Live ALB /health check passed!"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "ALB health check timed out"
+          exit 1

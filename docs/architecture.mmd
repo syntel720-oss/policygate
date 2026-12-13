@@ -1,0 +1,45 @@
+flowchart TB
+    Client["Internal Engineering Teams<br/>(Tenant JWT / Argon2 API Key)"]
+    WAF["Optional AWS WAFv2<br/>(IP Rate Limiting)"]
+    ALB["Public Application Load Balancer<br/>(2 Public Subnets · /health)"]
+
+    subgraph VPC["AWS VPC 10.0.0.0/16 (2 Availability Zones)"]
+        subgraph PubSub["Public Subnets (AZ-a, AZ-b)"]
+            ALB
+            NAT["NAT Gateway<br/>(1 Demo / 2 Prod HA)"]
+        end
+
+        subgraph PrivSub["Private Subnets (AZ-a, AZ-b · No Public IPs)"]
+            ECS1["ECS Fargate Task 1<br/>FastAPI Gateway :8000"]
+            ECS2["ECS Fargate Task 2<br/>FastAPI Gateway :8000"]
+        end
+
+        S3EP["S3 Gateway VPC Endpoint<br/>($0 NAT Egress)"]
+        DDBEP["DynamoDB Gateway VPC Endpoint<br/>($0 NAT Egress)"]
+    end
+
+    subgraph AWSData["AWS Managed Data & Security Plane"]
+        DDB["DynamoDB Tables (On-Demand)<br/>Tenants · Atomic Quotas · TTL Cache"]
+        S3["S3 Audit Bucket (SSE-KMS)<br/>Hive-Partitioned JSON · 90d Glacier IR"]
+        SM["AWS Secrets Manager<br/>JWT & Platform Admin Keys"]
+        CW["CloudWatch Logs (14d)<br/>Dashboard & 5XX/p95 Alarms"]
+    end
+
+    subgraph LLMs["Upstream LLM Providers (Auto-Failover)"]
+        Primary["Primary: Anthropic Claude / Amazon Bedrock"]
+        Secondary["Secondary: OpenAI / Backup Bedrock Model"]
+    end
+
+    Client --> WAF --> ALB
+    ALB -->|"SG: Port 8000 Only"| ECS1
+    ALB -->|"SG: Port 8000 Only"| ECS2
+
+    ECS1 --> DDBEP --> DDB
+    ECS2 --> DDBEP
+    ECS1 --> S3EP --> S3
+    ECS2 --> S3EP
+
+    ECS1 --> NAT --> Primary
+    ECS2 --> NAT --> Secondary
+    ECS1 -.->|"Task Execution Role"| SM
+    ECS1 -.->|"Structured JSON"| CW
