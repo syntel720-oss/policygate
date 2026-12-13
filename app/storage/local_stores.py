@@ -21,12 +21,19 @@ class _SQLiteBase:
         self._db_path = db_path
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA busy_timeout=5000;")
+        self._conn.execute("PRAGMA busy_timeout=10000;")
         self._lock = asyncio.Lock()
-        self._init_schema()
+        for attempt in range(5):
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                self._init_schema()
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def _init_schema(self) -> None:
         self._conn.executescript(
